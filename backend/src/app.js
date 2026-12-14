@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
@@ -5,8 +8,15 @@ import morgan from 'morgan';
 import { errorHandler, notFoundHandler } from './middleware/error.middleware.js';
 import apiRouter from './routes/index.js';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const FRONTEND_DIST_DIR = path.resolve(__dirname, '../../frontend/dist');
+
 export function createApp() {
   const app = express();
+
+  // 讓 Express 正確辨識 Cloudflare Quick Tunnel 轉送的 HTTPS 標頭
+  app.set('trust proxy', 1);
 
   app.use(
     helmet({
@@ -23,7 +33,7 @@ export function createApp() {
 
   app.use(morgan('dev'));
 
-  // 保留 rawBody 供後續 LINE Webhook HMAC-SHA256 驗簽使用
+  // 保留 rawBody 供 LINE Webhook HMAC-SHA256 驗簽使用
   app.use(
     express.json({
       limit: '2mb',
@@ -34,8 +44,18 @@ export function createApp() {
   );
 
   app.use('/api/v1', apiRouter);
+  app.use('/api', notFoundHandler);
 
-  app.use(notFoundHandler);
+  // 若已執行過 npm run build:frontend，則由同一個 Node.js 伺服器提供前端靜態頁面
+  if (fs.existsSync(FRONTEND_DIST_DIR)) {
+    app.use(express.static(FRONTEND_DIST_DIR));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(FRONTEND_DIST_DIR, 'index.html'));
+    });
+  } else {
+    app.use(notFoundHandler);
+  }
+
   app.use(errorHandler);
 
   return app;
