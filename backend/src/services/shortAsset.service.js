@@ -70,8 +70,8 @@ WrapStyle: 1
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Banner,Microsoft JhengHei,62,&H00FFFFFF,&H000000FF,&H00180910,&H993B0D1E,1,0,0,0,100,100,1,0,3,18,0,8,60,60,180,1
-Style: Caption,Microsoft JhengHei,54,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,1,0,1,5,2,2,55,55,260,1
+Style: Banner,${SUBTITLE_FONT},42,&H00FFFFFF,&H000000FF,&H00180910,&H993B0D1E,1,0,0,0,100,100,1,0,3,18,0,8,60,60,120,1
+Style: Caption,${SUBTITLE_FONT},36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,1,0,1,5,2,2,55,55,175,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -496,6 +496,7 @@ async function runShortGenerationJob(assetId) {
 
     // 5. 將選中片段的字幕時間軸歸零對齊 actualClipStart
     const captionLines = splitIntoCleanCaptionLines(selectedSegments, relClipStart);
+    const SUBTITLE_FONT = process.platform === 'win32' ? '${SUBTITLE_FONT}' : 'Noto Sans CJK TC';
     const assContent = buildAssSubtitleFile({
       title: actualTitle,
       lines: captionLines,
@@ -516,7 +517,7 @@ async function runShortGenerationJob(assetId) {
         '-avoid_negative_ts',
         'make_zero',
         '-filter_complex',
-        '[0:v]split=2[bg][fg];[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bg_blur];[fg]scale=1080:-2:force_original_aspect_ratio=decrease[fg_scaled];[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2,ass=subtitles.ass[outv]',
+        '[0:v]split=2[bg][fg];[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=16:4[bg_blur];[fg]scale=720:-2:force_original_aspect_ratio=decrease[fg_scaled];[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2,ass=subtitles.ass[outv]',
         '-map',
         '[outv]',
         '-map',
