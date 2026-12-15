@@ -12,7 +12,6 @@ import {
 } from '../constants/enums.js';
 import {
   Conversation,
-  Course,
   Faq,
   Message,
   Question,
@@ -31,6 +30,9 @@ export const NO_ANSWER_TEXT = '目前資料庫片段不足以回答這個問題�
 const MAX_QUESTION_CHARS = 50;
 const DEFAULT_DAILY_ASK_LIMIT = 5;
 const FAQ_SEMANTIC_THRESHOLD = 0.95;
+
+const TRADITIONAL_SYSTEM_RULE =
+  '你必須全程使用標準「台灣繁體中文（正體中文）」回答，絕對禁止輸出任何簡體字。';
 
 function getAiClient() {
   if (!env.geminiApiKey) return null;
@@ -51,7 +53,6 @@ export function normalizeQuestionText(text) {
 }
 
 function getTaipeiDayStart() {
-  // 台灣時間 UTC+8 換日基準
   const now = new Date();
   const taipeiMs = now.getTime() + 8 * 60 * 60 * 1000;
   const taipeiDate = new Date(taipeiMs);
@@ -83,9 +84,6 @@ export async function assertDailyAskLimit(user) {
   }
 }
 
-const TRADITIONAL_SYSTEM_RULE =
-  '你必須全程使用標準「台灣繁體中文（正體中文）」回答，絕對禁止在任何情況下輸出簡體字。';
-
 async function generateTextWithFallback(prompt, expectJson = false) {
   const ai = getAiClient();
   if (ai) {
@@ -95,6 +93,7 @@ async function generateTextWithFallback(prompt, expectJson = false) {
         contents: prompt,
         config: {
           systemInstruction: TRADITIONAL_SYSTEM_RULE,
+          temperature: 0.1,
           ...(expectJson ? { responseMimeType: 'application/json' } : {}),
         },
       });
@@ -113,7 +112,7 @@ async function generateTextWithFallback(prompt, expectJson = false) {
         { role: 'system', content: TRADITIONAL_SYSTEM_RULE },
         { role: 'user', content: prompt },
       ],
-      temperature: 0.2,
+      temperature: 0.1,
       ...(expectJson ? { response_format: { type: 'json_object' } } : {}),
     });
     const text = completion.choices?.[0]?.message?.content?.trim();
@@ -123,20 +122,26 @@ async function generateTextWithFallback(prompt, expectJson = false) {
   throw new AppError(502, 'ANSWER_PROVIDER_ERROR', 'AI 回答服務暫時無法使用，請稍後重試');
 }
 
-async function rewriteFollowUpQuestion(question, history) {
-  if (!Array.isArray(history) || history.length === 0) return question;
+// 通用檢索擴展：補回多輪代名詞 + 依課程領域補上同義別稱／中英文簡稱（僅用於向量檢索）
+async function buildSearchQuery(question, history, course) {
+  const hasHistory = Array.isArray(history) && history.length > 0;
+  const recentText = hasHistory
+    ? history
+        .slice(-6)
+        .map((m) => `${m.role === 'user' ? '學生' : '助教'}: ${m.content}`)
+        .join('\n')
+    : '（無前文）';
 
-  const recentText = history
-    .slice(-6)
-    .map((m) => `${m.role === 'user' ? '學生' : '助教'}: ${m.content}`)
-    .join('\n');
-
-  const prompt = `你是搜尋查詢改寫助手。請根據以下對話紀錄，把學生的最新追問改寫成一句「不看前文也能獨立搜尋」的繁體中文完整問題（保留專有名詞，不要回答問題，只輸出改寫後的一句話，最多 60 字）。
+  const prompt = `你是課程搜尋查詢優化助手。課程名稱為「${course.title}」（${course.description || '無補充說明'}）。
+請根據對話紀錄與課程領域，將學生的最新提問轉寫成一句最適合向量搜尋的繁體中文檢索句：
+1. 若問題有代名詞或追問，請補回前文主詞使其語意獨立。
+2. 適度補上該專有名詞本身的中英文對照、常見縮寫或對應序號／同義別稱（僅限同一概念的同義詞，不可發散成其他無關章節）。
+3. 不要回答問題，只輸出單一行檢索字串（最多 60 字）。
 
 對話紀錄：
 ${recentText}
 
-最新追問：${question}`;
+學生提問：${question}`;
 
   try {
     const rewritten = await generateTextWithFallback(prompt, false);
@@ -190,7 +195,6 @@ export async function askQuestion({
     throw new AppError(400, 'QUESTION_TOO_LONG', `問題字數不可超過 ${MAX_QUESTION_CHARS} 字`);
   }
 
-  // 1. 重驗課程存取權與每日提問上限
   const { course } = await assertCanAccessCourse(user, courseId);
   await assertDailyAskLimit(user);
 
@@ -203,7 +207,7 @@ export async function askQuestion({
   const allowedVideoIds = courseVideos.map((v) => String(v._id));
 
   if (allowedVideoIds.length === 0) {
-    const usageLog = await UsageLog.create({
+    await UsageLog.create({
       userId: user.id,
       courseId: course._id,
       event: USAGE_EVENTS.ASK,
@@ -216,7 +220,6 @@ export async function askQuestion({
       answer: NO_ANSWER_TEXT,
       status: QUESTION_STATUSES.NO_MATCH,
       source,
-      sourceUsageLogId: usageLog._id,
     });
     return {
       answer: NO_ANSWER_TEXT,
@@ -229,7 +232,7 @@ export async function askQuestion({
   const hasHistory = Array.isArray(conversationHistory) && conversationHistory.length > 0;
   const normalizedQ = normalizeQuestionText(cleanQuestion);
 
-  // 2. 第一層 FAQ 快取（無對話歷史 + 正規化文字完全相同）
+  // 1. 第一層 FAQ 快取（無對話歷史 + 正規化文字完全相同）
   if (!hasHistory) {
     const exactFaq = await Faq.findOne({
       courseId: course._id,
@@ -270,14 +273,11 @@ export async function askQuestion({
     }
   }
 
-  // 3. 多輪追問改寫 + 問題向量化
-  const standaloneQuestion = hasHistory
-    ? await rewriteFollowUpQuestion(cleanQuestion, conversationHistory)
-    : cleanQuestion;
-
+  // 2. 通用檢索句優化 + 向量化
+  const standaloneQuestion = await buildSearchQuery(cleanQuestion, conversationHistory, course);
   const queryVector = await embedText(standaloneQuestion, 'RETRIEVAL_QUERY');
 
-  // 4. 第二層 FAQ 語意快取（後端記憶體計算餘弦相似度 >= 0.95）
+  // 3. 第二層 FAQ 語意快取（後端記憶體餘弦相似度 >= 0.95）
   if (!hasHistory) {
     const courseFaqs = await Faq.find({ courseId: course._id }).limit(100);
     let bestFaq = null;
@@ -328,7 +328,7 @@ export async function askQuestion({
     }
   }
 
-  // 5. Atlas Vector Search 檢索前 15 個片段（嚴格限定在 allowedVideoIds 課程範圍內）
+  // 4. Atlas Vector Search 檢索前 15 個片段（限定在 allowedVideoIds 課程範圍內）
   const rawCandidates = await VideoSegment.aggregate([
     {
       $vectorSearch: {
@@ -354,7 +354,6 @@ export async function askQuestion({
     },
   ]);
 
-  // 二次應用層範圍過濾保險
   const candidates = rawCandidates.filter((seg) => videoMap.has(String(seg.videoId)));
 
   if (candidates.length === 0) {
@@ -380,7 +379,7 @@ export async function askQuestion({
     };
   }
 
-  // 6. 嚴格依據片段作答與引用驗證
+  // 5. 嚴格依據片段作答（通用同義別稱容錯，絕不編造教材外知識）
   const contextLines = candidates
     .map(
       (c, i) =>
@@ -388,18 +387,19 @@ export async function askQuestion({
     )
     .join('\n');
 
-  const prompt = `你是課程 AI 助教，請嚴格根據以下「課程影片逐字稿片段」以繁體中文回答學生問題。
+  const prompt = `你是課程 AI 助教，請嚴格根據以下「課程影片逐字稿片段」以台灣繁體中文回答學生問題。
 
 嚴格規則：
 1. 只能使用下方片段中有提到的知識回答，絕對不可編造、補充教材以外的內容。
-2. 只有在所有片段都沒有提到問題主題時，answer 才必須回傳固定文字：「${NO_ANSWER_TEXT}」，且 usedCodes 回傳空陣列 []。
-3. 若部分片段有提到相關內容，請就現有片段盡力清楚整理回答，並在 usedCodes 列出實際有參考到的片段編號（例如 ["S1", "S3"]，最多 4 個）。
-4. 請以 JSON 格式輸出：{"answer": "...", "usedCodes": ["S1", ...]}
+2. 若老師在片段中使用了該概念的同義詞、中英文對照名稱、縮寫、或明確對應的序號／功能別稱，且片段內容確實正在講解該概念本身，請依據片段實際講述的內容作答，並附註影片中實際使用的稱呼；若片段有語音辨識造成的同音錯字，請以正確繁體術語呈現。
+3. 只有在所有片段都沒有提到該問題的相關概念時，answer 才必須回傳固定文字：「${NO_ANSWER_TEXT}」，且 usedCodes 回傳空陣列 []。
+4. 若部分片段有提到相關內容，請就現有片段盡力清楚整理回答，並在 usedCodes 列出實際有參考到的片段編號（例如 ["S1", "S3"]，最多 4 個）。
+5. 請以 JSON 格式輸出：{"answer": "...", "usedCodes": ["S1", ...]}
 
 課程片段：
 ${contextLines}
 
-學生問題：${standaloneQuestion}`;
+學生問題：${cleanQuestion}`;
 
   const rawJson = await generateTextWithFallback(prompt, true);
   let parsed;
@@ -423,7 +423,6 @@ ${contextLines}
     ? []
     : candidates.filter((_, idx) => usedSet.has(`S${idx + 1}`)).slice(0, 4);
 
-  // 若模型給出正面回答但漏填 usedCodes，取最相關的第 1 筆作為來源保證可溯源
   const finalAdopted =
     !isRefusal && adoptedSegments.length === 0 ? [candidates[0]] : adoptedSegments;
 
@@ -458,7 +457,6 @@ ${contextLines}
     questionEmbedding: isRefusal ? [] : queryVector,
   });
 
-  // 符合條件（非拒答且無對話歷史）才寫入 FAQ 快取
   if (!isRefusal && !hasHistory && matchSnapshots.length > 0) {
     await Faq.findOneAndUpdate(
       { courseId: course._id, normalizedQuestion: normalizedQ },
@@ -486,7 +484,6 @@ ${contextLines}
   };
 }
 
-// 網頁多輪對話容器與訊息讀寫
 export async function listConversations(user, courseId) {
   await assertCanAccessCourse(user, courseId);
   return Conversation.find({ userId: user.id, courseId })
@@ -512,7 +509,6 @@ export async function listMessages(user, conversationId) {
   const courseVideos = await Video.find({ courseId: conv.courseId }).lean();
   const videoMap = new Map(courseVideos.map((v) => [String(v._id), v]));
 
-  // 即時為歷史引用片段補上目前有效的預簽名 playbackUrl
   for (const m of msgs) {
     if (m.role === MESSAGE_ROLES.ASSISTANT && Array.isArray(m.sources) && m.sources.length > 0) {
       m.sources = await buildCitationsWithPlaybackUrl(m.sources, videoMap);

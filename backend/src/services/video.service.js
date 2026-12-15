@@ -35,10 +35,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const TMP_ROOT = path.resolve(__dirname, '../../tmp');
 
-const MAX_VIDEO_BYTES = 500 * 1024 * 1024; // 單支影片上限 500 MB
-const SEGMENT_AUDIO_SECONDS = 1500; // 每段 25 分鐘（32kbps 約 6 MB，遠低於 Groq 25 MB 上限）
+const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
+const SEGMENT_AUDIO_SECONDS = 1500;
 
-// 全域單一並發排程器（一次處理 1 支影片）
 const processingQueue = [];
 let isWorkerRunning = false;
 
@@ -203,10 +202,18 @@ function chunkTranscriptSentences(sentences) {
   return chunks;
 }
 
-async function ensureChunksTraditionalChinese(chunks) {
+// 通用：依「課程名稱、簡介與影片標題」動態校對同音錯字並統一轉為台灣繁體中文
+async function ensureChunksTraditionalChinese(chunks, context = {}) {
   if (!env.geminiApiKey || chunks.length === 0) return;
   const ai = getAiClient();
   const BATCH_SIZE = 30;
+  const contextLine = [
+    context.courseTitle ? `課程名稱：${context.courseTitle}` : '',
+    context.courseDesc ? `課程簡介：${context.courseDesc}` : '',
+    context.videoTitle ? `影片標題：${context.videoTitle}` : '',
+  ]
+    .filter(Boolean)
+    .join('；');
 
   for (let start = 0; start < chunks.length; start += BATCH_SIZE) {
     const slice = chunks.slice(start, start + BATCH_SIZE);
@@ -214,8 +221,12 @@ async function ensureChunksTraditionalChinese(chunks) {
     try {
       const res = await ai.models.generateContent({
         model: env.geminiChatModel,
-        contents: `請將以下 JSON 陣列內的每一句逐字稿全部轉換為「台灣標準繁體中文」（修正簡體字與明顯同音錯字，不可增減句子數量或改寫語意）。請直接回傳相同長度的 JSON 字串陣列：\n${JSON.stringify(inputTexts)}`,
-        config: { responseMimeType: 'application/json' },
+        config: {
+          systemInstruction: '你必須全程使用台灣標準繁體中文，嚴禁輸出簡體字。',
+          responseMimeType: 'application/json',
+        },
+        contents: `背景資訊：${contextLine || '一般教學課程'}。
+請將以下 JSON 陣列內的每一句語音逐字稿全部轉換為「台灣標準繁體中文」，並依上述課程學科領域，自動修正明顯的語音辨識同音錯字或英文專有名詞聽寫錯誤（不可增減句子數量、不可擅自改寫原意）。請直接回傳相同長度的 JSON 字串陣列：\n${JSON.stringify(inputTexts)}`,
       });
       const converted = JSON.parse(res.text || '[]');
       if (Array.isArray(converted) && converted.length === slice.length) {
@@ -252,7 +263,6 @@ async function transcribeFromPresignedUrl(presignedUrl, workDir) {
   const groq = getGroqClient();
   const outputPattern = path.join(workDir, 'chunk_%03d.mp3');
 
-  // 直接以 FFmpeg 讀取 HTTPS 串流抽取 32kbps 單聲道音軌並自動每 25 分鐘分段
   await runCommand('ffmpeg', [
     '-y',
     '-i',
@@ -440,8 +450,14 @@ async function processSingleVideoJob(job) {
       throw new Error('未辨識到任何語音或字幕內容');
     }
 
+    const courseDoc = await Course.findById(video.courseId).select('title description').lean();
     const chunks = chunkTranscriptSentences(sentences);
-    await ensureChunksTraditionalChinese(chunks);
+    await ensureChunksTraditionalChinese(chunks, {
+      courseTitle: courseDoc?.title || '',
+      courseDesc: courseDoc?.description || '',
+      videoTitle: video.title || '',
+    });
+
     await VideoSegment.deleteMany({ videoId: String(video._id) });
 
     const segmentDocs = [];
@@ -502,7 +518,6 @@ function enqueueVideoJob(videoId, srtText = null) {
   setImmediate(drainQueue);
 }
 
-// 伺服器重啟時，將中斷在 processing 的影片復原為 failed 供教師重試
 export async function recoverInterruptedVideos() {
   await Video.updateMany(
     { 'processing.status': VIDEO_PROCESSING_STATUSES.PROCESSING },
@@ -548,7 +563,6 @@ export async function createUploadedVideo(
     throw new AppError(400, 'VALIDATION_ERROR', '無效的雲端檔案路徑');
   }
 
-  // 確認 B2 確實已完成直傳
   await headStorageObject(storageKey).catch(() => {
     throw new AppError(400, 'UPLOAD_NOT_FOUND', '雲端尚未收到檔案，請重新上傳');
   });
@@ -638,7 +652,6 @@ export async function listCourseVideos(user, courseId) {
   const videos = await Video.find({ _id: { $in: course.videoIds } }).lean();
   const videoMap = new Map(videos.map((v) => [String(v._id), v]));
 
-  // 依 course.videoIds 有序排列並即時簽發 2 小時有效播放網址
   const ordered = [];
   for (const vid of course.videoIds) {
     const v = videoMap.get(String(vid));

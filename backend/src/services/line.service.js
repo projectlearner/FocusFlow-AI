@@ -81,7 +81,7 @@ async function getSelectableCoursesForStudent(studentId) {
     status: COURSE_STATUSES.PUBLISHED,
   })
     .sort({ updatedAt: -1 })
-    .limit(4) // LINE 按鈕範本上限為 4 個選項
+    .limit(4)
     .lean();
 
   return courses;
@@ -97,7 +97,6 @@ async function handleBindMessage(lineUserId, rawToken, replyToken) {
     return;
   }
 
-  // 若此 LINE 帳號原本綁定其他系統帳號，先解除舊綁定
   await User.updateMany(
     { lineUserId },
     {
@@ -234,7 +233,6 @@ export async function processWebhookEvents(events = []) {
       if (event.type === 'message' && event.message?.type === 'text') {
         const text = String(event.message.text || '').trim();
 
-        // 1. 檢查是否為一次性綁定碼（64 碼 hex 或 BIND:<token>）
         const bindMatch = text.match(/^(?:BIND:)?([a-f0-9]{64})$/i);
         if (bindMatch) {
           await handleBindMessage(lineUserId, bindMatch[1].toLowerCase(), replyToken);
@@ -271,7 +269,6 @@ export async function processWebhookEvents(events = []) {
           continue;
         }
 
-        // 執行與網頁端完全相同的授權與 AI 問答流程
         try {
           const qaRes = await askQuestion({
             user: toPublicUser(user),
@@ -281,14 +278,16 @@ export async function processWebhookEvents(events = []) {
             source: QUESTION_SOURCES.LINE,
           });
 
-          // 保留最近 4 輪（8 則）對話脈絡
-          const nextHistory = [
-            ...(user.lineConversationHistory || []),
-            { role: 'user', content: text },
-            { role: 'model', content: qaRes.answer },
-          ].slice(-8);
-          user.lineConversationHistory = nextHistory;
-          await user.save();
+          // 僅成功回答時才存進多輪脈絡，避免拒答影響下一題追問
+          if (qaRes.answerStatus === 'answered') {
+            const nextHistory = [
+              ...(user.lineConversationHistory || []),
+              { role: 'user', content: text },
+              { role: 'model', content: qaRes.answer },
+            ].slice(-8);
+            user.lineConversationHistory = nextHistory;
+            await user.save();
+          }
 
           let replyText = qaRes.answer;
           if (qaRes.citations.length > 0) {
