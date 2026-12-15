@@ -28,7 +28,7 @@ import { embedText } from './video.service.js';
 
 export const NO_ANSWER_TEXT = '目前資料庫片段不足以回答這個問題。';
 const MAX_QUESTION_CHARS = 50;
-const DEFAULT_DAILY_ASK_LIMIT = 5;
+const DEFAULT_DAILY_ASK_LIMIT = 30;
 const FAQ_SEMANTIC_THRESHOLD = 0.95;
 
 const TRADITIONAL_SYSTEM_RULE =
@@ -71,7 +71,7 @@ export async function assertDailyAskLimit(user) {
 
   const todayCount = await Question.countDocuments({
     userId: user.id,
-    status: { $in: [QUESTION_STATUSES.ANSWERED, QUESTION_STATUSES.NO_MATCH] },
+    status: QUESTION_STATUSES.ANSWERED,
     askedAt: { $gte: startOfDay },
   });
 
